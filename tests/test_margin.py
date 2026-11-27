@@ -151,3 +151,152 @@ def test_max_12_orders_enumeration_size_and_speed():
     # 12 张跨期买 10 手全成交 => +120 / -120 => 24000 - 9600 = 14400
     assert worst["max_margin"] == 14400
     assert worst["fills"] == [10] * 12
+
+
+# ---- 限额调整撤单方案 ----------------------------------------------------
+
+def plan_bruteforce(near0, far0, orders, limit):
+    """直接对每个保留子集做逐手全枚举，求最少撤销手数的最优方案。"""
+    n = len(orders)
+    total = sum(o["remaining"] for o in orders)
+    best = None
+    for mask in range(1 << n):
+        kept = [orders[i] for i in range(n) if (mask >> i) & 1]
+        worst = margin.worst_case_bruteforce(near0, far0, kept)
+        if worst["max_margin"] > limit:
+            continue
+        cancelled_lots = total - sum(o["remaining"] for o in kept)
+        key = (cancelled_lots, n - len(kept))
+        if best is None or key < best[0]:
+            best = (key, mask, worst["max_margin"])
+    return best
+
+
+def test_plan_cancellation_infeasible_when_position_exceeds_limit():
+    plan = margin.plan_cancellation(2, -1, [], 100)
+    assert plan["feasible"] is False
+    assert plan["current_margin"] == 220
+    assert plan["shortfall"] == 120
+    assert plan["cancelled_indices"] == []
+
+
+def test_plan_cancellation_no_orders_needed():
+    plan = margin.plan_cancellation(2, -1, [], 220)
+    assert plan["feasible"] is True
+    assert plan["cancelled_indices"] == []
+    assert plan["max_margin"] == 220
+    assert plan["cancelled_lots"] == 0
+
+
+def test_plan_cancellation_minimises_cancelled_lots():
+    # 期初 0/0，两张单：近月买 5 手（500）与近月卖 4 手（-400）。
+    # 若全保留，最坏是近月 +5 => 500。限额设 400 时必须撤掉买 5 手；
+    # 撤卖 4 手不够（最坏仍是 500），因此最优撤 5 手。
+    orders = [make_order(1, 0, 5), make_order(-1, 0, 4)]
+    plan = margin.plan_cancellation(0, 0, orders, 400)
+    assert plan["feasible"] is True
+    assert plan["cancelled_lots"] == 5
+    assert plan["cancelled_indices"] == [0]
+    assert plan["max_margin"] == 400
+    assert plan["retained_indices"] == [1]
+
+    # 限额 400 时撤掉卖 4 手也可行吗？不行：买 5 全成交 => 500 > 400
+    plan2 = margin.plan_cancellation(0, 0, orders, 500)
+    assert plan2["cancelled_indices"] == []
+    assert plan2["cancelled_lots"] == 0
+    assert plan2["max_margin"] == 500
+
+
+def test_plan_cancellation_keeps_cheapest_hedges():
+    # 期初 0/0，跨期买 6 手（+6/-6）与近月买 2 手。两张都全成交 => +8/-6，
+    # 保证金 1400-480=920；只留跨期单 => 720；只留近月买单 => 200。
+    orders = [make_order(1, -1, 6), make_order(1, 0, 2)]
+    # 限额 800：撤掉 2 手的近月买单即可（剩跨期单最坏 720），
+    # 比撤 6 手跨期单更省手数。
+    plan = margin.plan_cancellation(0, 0, orders, 800)
+    assert plan["cancelled_indices"] == [1]
+    assert plan["cancelled_lots"] == 2
+    assert plan["max_margin"] == 720
+
+    # 限额 700：仅撤 2 手不够（跨期单最坏 720 > 700），须撤 6 手跨期单；
+    # 剩近月买单最坏 200。
+    plan = margin.plan_cancellation(0, 0, orders, 700)
+    assert plan["feasible"] is True
+    assert plan["cancelled_lots"] == 6
+    assert plan["cancelled_indices"] == [0]
+    assert plan["max_margin"] == 200
+
+
+def test_plan_cancellation_fills_attain_max_margin():
+    orders = [make_order(1, 0, 3), make_order(0, -1, 2)]
+    plan = margin.plan_cancellation(1, 0, orders, 1000)
+    assert plan["feasible"] is True
+    assert plan["cancelled_indices"] == []
+    near, far = margin.apply_fills(1, 0, orders, plan["fills"])
+    assert (near, far) == (plan["near_position"], plan["far_position"])
+    assert margin.margin_requirement(near, far) == plan["max_margin"]
+
+
+def test_plan_cancellation_obeys_spread_discount():
+    # 期初 0/0，跨期卖 4 手（-4/+4）：全成交 800-320=480，与成交手数无关地
+    # 线性（每手净增 20），故限额 480 时无需撤单。
+    orders = [make_order(-1, 1, 4)]
+    plan = margin.plan_cancellation(0, 0, orders, 480)
+    assert plan["cancelled_indices"] == []
+    assert plan["max_margin"] == 480
+    # 限额 479 时连跨期单都不能留，只能撤 4 手。
+    plan = margin.plan_cancellation(0, 0, orders, 479)
+    assert plan["cancelled_indices"] == [0]
+    assert plan["cancelled_lots"] == 4
+    assert plan["max_margin"] == 0
+
+
+def test_plan_cancellation_matches_bruteforce_random():
+    """随机场景：保留集合的最坏保证金与逐手全枚举一致，且撤销手数最少。"""
+    rng = random.Random(20261128)
+    deltas = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1)]
+    for scenario in range(200):
+        n = rng.randint(0, 4)
+        orders = [make_order(*rng.choice(deltas), rng.randint(1, 4)) for _ in range(n)]
+        near0 = rng.randint(-4, 4)
+        far0 = rng.randint(-4, 4)
+        current = margin.margin_requirement(near0, far0)
+        worst_all = margin.worst_case(near0, far0, orders)["max_margin"]
+        # 在 [current, worst_all] 内随机取值，含两端
+        limit = rng.randint(current, max(current, worst_all))
+
+        plan = margin.plan_cancellation(near0, far0, orders, limit)
+        assert plan["feasible"] is True
+        kept = [orders[i] for i in plan["retained_indices"]]
+        worst = margin.worst_case(near0, far0, kept)["max_margin"]
+        assert worst == plan["max_margin"]
+        assert worst <= limit
+
+        expected = plan_bruteforce(near0, far0, orders, limit)
+        assert plan["cancelled_lots"] == expected[0][0], (
+            f"场景 {scenario} 撤销手数非最少: plan={plan}, expected={expected}"
+        )
+        # 撤销手数相同时，允许不同的平手方案（例如少撤单据 vs 少留单据），
+        # 只要求方案本身可行且达成其声称的最高保证金。
+        kept_fills = [plan["fills"][i] for i in plan["retained_indices"]]
+        near, far = margin.apply_fills(near0, far0, kept, kept_fills)
+        assert margin.margin_requirement(near, far) == plan["max_margin"]
+
+
+def test_plan_cancellation_full_12_orders_speed_and_optimum():
+    """12 笔单据时 2^12 子集 / SOS DP 毫秒级完成，且撤销量严格最少。"""
+    import time
+
+    # 12 张近月买单各 10 手，期初空仓：保证金随成交单调增，全保留 => 12000。
+    # 限额 5000 时，最多保留 5 张（5000），其余 7 张（70 手）必须撤。
+    orders = [make_order(1, 0, 10) for _ in range(12)]
+    start = time.perf_counter()
+    plan = margin.plan_cancellation(0, 0, orders, 5000)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5
+    assert plan["feasible"] is True
+    assert plan["cancelled_lots"] == 70
+    assert plan["max_margin"] == 5000
+    assert plan["combinations"] == 4096
+    assert plan["retained_combinations"] == 1 << 5
+

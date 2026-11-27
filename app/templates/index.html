@@ -30,14 +30,17 @@
       </label>
       <button type="submit" class="btn btn-primary">应用并重置演练</button>
     </form>
+    <p class="hint">重置后期初资金同时作为风控保证金限额。</p>
   </section>
 
   <!-- 2. 状态卡片 -->
   <section class="stat-grid">
     <div class="stat"><span class="stat-label">账户资金</span><span class="stat-value" id="stat-cash">–</span><span class="stat-unit">元</span></div>
+    <div class="stat"><span class="stat-label">保证金限额（风控）</span><span class="stat-value" id="stat-limit">–</span><span class="stat-unit">元</span></div>
     <div class="stat"><span class="stat-label">当前保证金</span><span class="stat-value" id="stat-current">–</span><span class="stat-unit">元</span></div>
     <div class="stat"><span class="stat-label">最高保证金（上限试算）</span><span class="stat-value" id="stat-max">–</span><span class="stat-unit">元</span></div>
-    <div class="stat"><span class="stat-label">资金余量（资金 − 上限）</span><span class="stat-value" id="stat-headroom">–</span><span class="stat-unit">元</span></div>
+    <div class="stat"><span class="stat-label">限额余量（限额 − 最高保证金）</span><span class="stat-value" id="stat-limit-headroom">–</span><span class="stat-unit">元</span></div>
+    <div class="stat"><span class="stat-label">资金余量（资金 − 最高保证金）</span><span class="stat-value" id="stat-headroom">–</span><span class="stat-unit">元</span></div>
     <div class="stat"><span class="stat-label">近月净持仓</span><span class="stat-value" id="stat-near">–</span><span class="stat-unit">手</span></div>
     <div class="stat"><span class="stat-label">远月净持仓</span><span class="stat-value" id="stat-far">–</span><span class="stat-unit">手</span></div>
   </section>
@@ -109,6 +112,45 @@
       <ul class="logs" id="log-list"></ul>
     </section>
   </div>
+
+  <!-- 5. 风控限额调整 -->
+  <section class="card" id="limit-card">
+    <h2>④ 风控保证金限额调整</h2>
+    <p class="hint">
+      录入更低的保证金限额后，系统从活动委托中挑选需整笔撤销余量的单据：
+      保留的委托无论怎样成交，保证金都不超过新限额，且撤销的剩余手数合计最少。
+      新限额与撤单在同一笔提交中一起生效；仅持仓已超限时只报缺口，不改动原限额与委托。
+      求解期间仍可正常报成交——若提交时账面已变化，旧方案会被拒绝并要求重新试算。
+    </p>
+    <form id="limit-form" class="form-row">
+      <label>新保证金限额（元）
+        <input type="number" name="limit" id="limit-value" min="0" step="1" required>
+      </label>
+      <button type="submit" class="btn" id="btn-limit-preview">预演撤单方案</button>
+      <button type="button" class="btn btn-primary" id="btn-limit-apply" disabled>确认生效（限额 + 撤单）</button>
+    </form>
+
+    <div id="limit-result" class="hidden">
+      <div id="limit-head" class="trial-head"></div>
+      <dl class="kv" id="limit-kv"></dl>
+      <h3>拟撤销单据（整笔撤销未成交余量）</h3>
+      <table class="table">
+        <thead>
+        <tr><th>#</th><th>合约腿</th><th>已成交</th><th>剩余（本次撤销）</th></tr>
+        </thead>
+        <tbody id="limit-cancel-tbody"></tbody>
+      </table>
+      <p class="hint" id="limit-cancel-empty" style="display:none">无需撤单，仅调整限额。</p>
+      <h3>保留单据与调整后最高成交组合</h3>
+      <table class="table">
+        <thead>
+        <tr><th>#</th><th>合约腿</th><th>剩余</th><th>最高组合下成交</th></tr>
+        </thead>
+        <tbody id="limit-retain-tbody"></tbody>
+      </table>
+      <p class="hint" id="limit-stale" style="display:none"></p>
+    </div>
+  </section>
 </main>
 
 <div id="trial-modal" class="modal hidden">

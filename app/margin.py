@@ -155,6 +155,159 @@ def worst_case_bruteforce(
     return best
 
 
+def plan_cancellation(
+    near0: int,
+    far0: int,
+    orders: Sequence[dict],
+    limit: int,
+) -> dict:
+    """为新限额挑选要整笔撤销余量的活动挂单，并给出调整后的最高保证金。
+
+    约束：保留下来的单据无论怎样成交（含部分成交），保证金都不得超过
+    ``limit``；在满足约束的方案中，撤销的剩余手数合计最少。
+
+    求解方法
+    --------
+    对活动单的每个子集 ``Q``，先算出“Q 中所有单全部成交”时的保证金
+    ``value[Q]``（共 2^N 个，N <= 12）。再由子集最大值变换（SOS DP）
+
+        worst[R] = max(value[Q] for Q ⊆ R)
+
+    得到“只保留 R 中单据时，任意成交组合下的最高保证金”。因为保证金在
+    成交手数盒子上是凸函数，最大值必在每单 0 手 / 全成交的顶点取得（见
+    ``worst_case``），而 R 内所有顶点组合恰好是 R 的所有子集 Q。
+
+    最后在 ``worst[R] <= limit`` 的 R 中，取被撤销剩余手数最少者；平手时
+    优先少撤单据、再按单序取最小方案。复杂度 O(N·2^N)。
+
+    返回 dict::
+
+        {
+          "feasible": bool,
+          "limit": int,
+          "current_margin": int,       # 仅持仓（期初/当前账面）保证金
+          "max_margin": int,           # 调整后（保留单据）的最高保证金
+          "shortfall": int,            # 不可行时 = 仅持仓保证金 - 限额
+          "cancelled_indices": [int],  # 以 orders 下标表示的被撤单据
+          "retained_indices": [int],
+          "cancelled_lots": int,       # 撤销的剩余手数合计
+          "cancelled_count": int,
+          "fills": [int],              # 调整后达到最高保证金的成交手数（与 orders 对齐）
+          "near_position": int,
+          "far_position": int,
+          "pairs": int,
+          "combinations": int,          # 全部顶点组合数 2^N
+          "retained_combinations": int, # 保留单据的顶点组合数 2^|R|
+        }
+
+    若仅持仓就已超过限额，则不可行（
+    ``feasible=False``、``shortfall>0``，撤销列表为空）。
+    """
+    n = len(orders)
+    size = 1 << n
+    remaining = [int(order["remaining"]) for order in orders]
+    near_delta = [int(order["near_delta"]) for order in orders]
+    far_delta = [int(order["far_delta"]) for order in orders]
+
+    near_sum = [0] * size
+    far_sum = [0] * size
+    lots_sum = [0] * size
+    for mask in range(1, size):
+        lsb = mask & -mask
+        index = lsb.bit_length() - 1
+        prev = mask ^ lsb
+        near_sum[mask] = near_sum[prev] + near_delta[index] * remaining[index]
+        far_sum[mask] = far_sum[prev] + far_delta[index] * remaining[index]
+        lots_sum[mask] = lots_sum[prev] + remaining[index]
+
+    # value[Q]：Q 中每张单都全部成交时的保证金
+    values = [
+        margin_requirement(near0 + near_sum[mask], far0 + far_sum[mask])
+        for mask in range(size)
+    ]
+    current_margin = values[0]
+    if current_margin > limit:
+        return {
+            "feasible": False,
+            "limit": limit,
+            "current_margin": current_margin,
+            "max_margin": current_margin,
+            "shortfall": current_margin - limit,
+            "cancelled_indices": [],
+            "retained_indices": list(range(n)),
+            "cancelled_lots": 0,
+            "cancelled_count": 0,
+            "fills": [0] * n,
+            "near_position": near0,
+            "far_position": far0,
+            "pairs": spread_pairs(near0, far0),
+            "combinations": size,
+            "retained_combinations": size,
+        }
+
+    # SOS DP：worst[R] = max(value[Q] for Q ⊆ R)
+    worst = values[:]
+    for index in range(n):
+        bit = 1 << index
+        for mask in range(size):
+            if mask & bit:
+                candidate = worst[mask ^ bit]
+                if candidate > worst[mask]:
+                    worst[mask] = candidate
+
+    total_lots = lots_sum[-1]
+    best_mask = 0
+    best_key: tuple[int, int, int] | None = None
+    for mask in range(size):
+        if worst[mask] > limit:
+            continue
+        cancelled_lots = total_lots - lots_sum[mask]
+        cancelled_count = n - mask.bit_count()
+        key = (cancelled_lots, cancelled_count, mask)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_mask = mask
+    # 空集（撤销全部活动单）必然可行，因为 current_margin <= limit。
+    assert best_key is not None
+
+    # 在保留集合内找一个达到 worst[best_mask] 的顶点成交组合
+    fill_mask = 0
+    submask = best_mask
+    while True:
+        if values[submask] == worst[best_mask]:
+            fill_mask = submask
+            break
+        if submask == 0:
+            break
+        submask = (submask - 1) & best_mask
+
+    cancelled_indices = [i for i in range(n) if not (best_mask >> i) & 1]
+    retained_indices = [i for i in range(n) if (best_mask >> i) & 1]
+    fills = [
+        remaining[i] if (fill_mask >> i) & 1 else 0 for i in range(n)
+    ]
+
+    return {
+        "feasible": True,
+        "limit": limit,
+        "current_margin": current_margin,
+        "max_margin": worst[best_mask],
+        "shortfall": 0,
+        "cancelled_indices": cancelled_indices,
+        "retained_indices": retained_indices,
+        "cancelled_lots": total_lots - lots_sum[best_mask],
+        "cancelled_count": len(cancelled_indices),
+        "fills": fills,
+        "near_position": near0 + near_sum[fill_mask],
+        "far_position": far0 + far_sum[fill_mask],
+        "pairs": spread_pairs(
+            near0 + near_sum[fill_mask], far0 + far_sum[fill_mask]
+        ),
+        "combinations": size,
+        "retained_combinations": 1 << best_mask.bit_count(),
+    }
+
+
 def order_delta(kind: str, direction: str) -> tuple[int, int]:
     """返回 (近月每手增量, 远月每手增量)，带符号。
 

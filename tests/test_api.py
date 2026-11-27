@@ -245,12 +245,337 @@ def test_setup_validation_and_reset(client):
     assert snap["headroom"] == 100 - 360
 
 
+def test_reset_sets_limit_to_opening_cash(client):
+    """重置演练后以期初资金作为保证金限额。"""
+    setup(client, cash=5000, near=0, far=0)
+    snap = client.get("/api/state").get_json()
+    assert snap["margin_limit"] == 5000
+
+    # 调整到更低限额后再重置，限额回到新的期初资金
+    post(client, "/api/limit", {"limit": 300})
+    assert client.get("/api/state").get_json()["margin_limit"] == 300
+    snap = setup(client, cash=1200, near=0, far=0)
+    assert snap["margin_limit"] == 1200
+
+
+# ---- 风控保证金限额调整 --------------------------------------------------
+
+def _place(client, kind, direction, lots, leg=None):
+    payload = {"kind": kind, "direction": direction, "lots": lots}
+    if leg:
+        payload["leg"] = leg
+    resp = post(client, "/api/orders", payload)
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()["snapshot"]["orders"][-1]["id"]
+
+
+def test_limit_preview_does_not_mutate_state(client):
+    setup(client, cash=5000, near=0, far=0)
+    _place(client, "single", "buy", 5, leg="near")   # 最坏 500
+    _place(client, "single", "buy", 3, leg="far")    # 最坏 300
+    before = client.get("/api/state").get_json()
+
+    resp = post(client, "/api/limit/trial", {"limit": 400})
+    assert resp.status_code == 200
+    plan = resp.get_json()["plan"]
+    assert plan["feasible"] is True
+    # 期初空仓，限额 400：只留远月买 3 手（300）或只留近月买 5 手（500 不行），
+    # 因此须撤近月 5 手，撤 5 手；或撤远月 3 手后近月 5 手仍 500 > 400，不可行。
+    assert plan["cancelled_lots"] == 5
+    assert [r["remaining"] for r in plan["cancelled"]] == [5]
+    assert plan["max_margin"] == 300
+
+    after = client.get("/api/state").get_json()
+    assert after["margin_limit"] == before["margin_limit"] == 5000
+    assert after["orders"] == before["orders"]
+
+
+def test_limit_apply_cancels_whole_remainder_and_updates_limit(client):
+    setup(client, cash=5000, near=0, far=0)
+    near_id = _place(client, "single", "buy", 5, leg="near")
+    far_id = _place(client, "single", "buy", 1, leg="far")
+    # 先部分成交近月买单 2 手：剩余 3 手，已成交 2 手保留
+    snap = post(client, f"/api/orders/{near_id}/fill", {"lots": 2}).get_json()
+    assert snap["near_position"] == 2
+
+    plan = post(client, "/api/limit/trial", {"limit": 300}).get_json()["plan"]
+    assert plan["feasible"] is True
+    resp = post(client, "/api/limit", {
+        "limit": 300,
+        "book_token": plan["book_token"],
+        "plan_id": plan["plan_id"],
+        "cancel_order_ids": [r["order_id"] for r in plan["cancelled"]],
+    })
+    assert resp.status_code == 200
+    body = resp.get_json()
+    snap = body["snapshot"]
+    assert snap["margin_limit"] == 300
+    # 近月已成交 2 手 + 剩余 3 手（最多到 5 手 => 500）、远月 1 手（300）：
+    # 只留近月单超限、只留远月单 300 可行，故整笔撤销近月剩余 3 手。
+    assert body["cancelled_count"] == 1
+    assert body["cancelled_lots"] == 3
+    orders = {o["id"]: o for o in snap["orders"]}
+    assert orders[near_id]["status"] == "cancelled"
+    assert orders[near_id]["filled"] == 2 and orders[near_id]["remaining"] == 0
+    assert orders[near_id]["cancel_reason"] == "limit"
+    assert orders[far_id]["status"] == "active"
+    # 撤单与限额同时生效：新账面的最高保证金 300 <= 限额 300
+    assert snap["max_margin"] == 300
+    assert snap["limit_headroom"] == 0
+    assert snap["near_position"] == 2 and snap["far_position"] == 0
+    assert any("风控撤单" in line for line in snap["logs"])
+
+
+def test_limit_apply_rejected_when_position_alone_exceeds(client):
+    setup(client, cash=5000, near=3, far=-3)  # 600 - 240 = 360
+    _place(client, "single", "buy", 1, leg="near")
+    before = client.get("/api/state").get_json()
+
+    resp = post(client, "/api/limit", {"limit": 300})
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["stale"] is False
+    assert body["plan"]["feasible"] is False
+    assert body["plan"]["shortfall"] == 60
+
+    after = client.get("/api/state").get_json()
+    assert after["margin_limit"] == before["margin_limit"] == 5000
+    assert after["orders"] == before["orders"]
+    assert any("拒绝限额调整" in line for line in after["logs"])
+
+
+def test_limit_apply_rejects_stale_plan_after_fill(client):
+    """求解期间可报成交；提交时账面已变，旧方案不能撤单或改限额。"""
+    setup(client, cash=5000, near=0, far=0)
+    near_id = _place(client, "single", "buy", 5, leg="near")
+    _place(client, "single", "buy", 3, leg="far")
+
+    plan = post(client, "/api/limit/trial", {"limit": 300}).get_json()["plan"]
+    assert plan["feasible"] is True
+    old_ids = [r["order_id"] for r in plan["cancelled"]]
+    old_token = plan["book_token"]
+    old_limit = client.get("/api/state").get_json()["margin_limit"]
+
+    # 求解期间成交 1 手，账面变化
+    resp = post(client, f"/api/orders/{near_id}/fill", {"lots": 1})
+    assert resp.status_code == 200
+
+    resp = post(client, "/api/limit", {
+        "limit": 300, "book_token": old_token, "cancel_order_ids": old_ids,
+    })
+    assert resp.status_code == 409
+    body = resp.get_json()
+    assert body["stale"] is True
+    assert body["book_token"] != old_token
+
+    after = client.get("/api/state").get_json()
+    # 旧方案没有撤单、没有改限额
+    assert after["margin_limit"] == old_limit
+    assert {o["id"]: o["status"] for o in after["orders"]}[near_id] == "active"
+    assert after["near_position"] == 1
+
+    # 按新账面重算后可正常生效
+    fresh = post(client, "/api/limit/trial", {"limit": 300}).get_json()["plan"]
+    assert fresh["book_token"] == after["book_token"]
+    resp = post(client, "/api/limit", {
+        "limit": 300,
+        "book_token": fresh["book_token"],
+        "cancel_order_ids": [r["order_id"] for r in fresh["cancelled"]],
+    })
+    assert resp.status_code == 200
+    snap = resp.get_json()["snapshot"]
+    assert snap["margin_limit"] == 300
+    assert snap["max_margin"] <= 300
+
+
+def test_limit_apply_without_token_always_recomputes_on_current_book(client):
+    """旧方案即使不带 token，也不能按旧账撤单：服务端按提交时账面重算。"""
+    setup(client, cash=5000, near=0, far=0)
+    near_id = _place(client, "single", "buy", 5, leg="near")
+    far_id = _place(client, "single", "buy", 3, leg="far")
+    stale_ids = [
+        r["order_id"]
+        for r in post(client, "/api/limit/trial", {"limit": 300}).get_json()["plan"]["cancelled"]
+    ]
+    assert stale_ids == [near_id]
+
+    post(client, f"/api/orders/{near_id}/fill", {"lots": 4})  # 账面变化：近月 4 手
+
+    # 不提交 token / cancel_order_ids：服务端按当前账面重算并生效。
+    # 当前 4/0，近月剩余 1 手；限额 500 时保留近月单、撤销远月 3 手。
+    resp = post(client, "/api/limit", {"limit": 500})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    snap = body["snapshot"]
+    orders = {o["id"]: o for o in snap["orders"]}
+    assert snap["margin_limit"] == 500
+    assert snap["max_margin"] == 500
+    assert orders[far_id]["status"] == "cancelled"
+    assert orders[near_id]["status"] == "active"
+    assert body["cancelled_lots"] == 3
+
+    # 用旧方案的单据集合提交：与当前账面最优方案不一致，按旧方案拒绝
+    resp = post(client, "/api/limit", {
+        "limit": 450, "cancel_order_ids": [far_id],
+    })
+    assert resp.status_code == 409
+    assert resp.get_json()["stale"] is True
+    after = client.get("/api/state").get_json()
+    assert after["margin_limit"] == 500  # 旧方案没有改限额
+    assert {o["id"]: o["status"] for o in after["orders"]}[near_id] == "active"
+
+
+def test_orders_and_trials_use_new_limit_after_apply(client):
+    """新限额生效后，试挂与挂单均按新限额判断。"""
+    setup(client, cash=5000, near=0, far=0)
+    _place(client, "single", "buy", 5, leg="near")
+    resp = post(client, "/api/limit", {"limit": 400})
+    assert resp.status_code == 200
+    snap = resp.get_json()["snapshot"]
+    assert snap["margin_limit"] == 400
+    assert snap["max_margin"] == 0  # 近月 5 手被整笔撤掉
+
+    # 试挂远月买 4 手：上限 400 <= 400，通过
+    trial = post(client, "/api/orders/trial", {
+        "kind": "single", "leg": "far", "direction": "buy", "lots": 4,
+    }).get_json()["trial"]
+    assert trial["accepted"] is True
+    assert trial["margin_limit"] == 400
+
+    # 试挂远月买 5 手：上限 500 > 400，按新限额拒绝（虽然 500 <= 资金 5000）
+    resp = post(client, "/api/orders", {
+        "kind": "single", "leg": "far", "direction": "buy", "lots": 5,
+    })
+    assert resp.status_code == 422
+    body = resp.get_json()
+    assert body["trial"]["projected_max_margin"] == 500
+    assert body["trial"]["shortfall"] == 100
+
+    # 挂 4 手可通过，且挂单上限按限额判断
+    resp = post(client, "/api/orders", {
+        "kind": "single", "leg": "far", "direction": "buy", "lots": 4,
+    })
+    assert resp.status_code == 200
+    assert resp.get_json()["snapshot"]["max_margin"] == 400
+
+
+def test_limit_fill_interleaving_keeps_margin_within_limit(client):
+    """调额与成交交错：每次成功调整后，保留委托无论怎样成交都不超新限额。"""
+    setup(client, cash=20_000, near=1, far=0)
+    _place(client, "spread", "buy", 8)
+    _place(client, "single", "buy", 6, leg="near")
+    _place(client, "single", "sell", 4, leg="far")
+
+    resp = post(client, "/api/limit", {"limit": 900})
+    assert resp.status_code == 200
+    snap = resp.get_json()["snapshot"]
+    assert snap["max_margin"] <= 900
+
+    # 对每个仍活动的单据登记成交，每次成交后最高保证金仍须 <= 限额
+    for order in snap["orders"]:
+        if order["status"] != "active":
+            continue
+        remaining = order["remaining"]
+        if remaining <= 0:
+            continue
+        resp = post(client, f"/api/orders/{order['id']}/fill", {"lots": remaining})
+        assert resp.status_code == 200
+        cur = resp.get_json()
+        assert cur["max_margin"] <= cur["margin_limit"] <= 900
+        assert cur["current_margin"] <= cur["margin_limit"]
+
+
+
 def test_index_page_renders(client):
     resp = client.get("/")
     assert resp.status_code == 200
     html = resp.get_data(as_text=True)
     assert "期货跨期保证金演练" in html
     assert "app.js" in html
+    assert "风控保证金限额调整" in html
+    assert "limit-value" in html and "btn-limit-apply" in html
+
+
+def test_limit_preview_and_apply_edge_cases(client):
+    setup(client, cash=1000, near=1, far=-1)  # 当前保证金 200-80=120
+    # 无活动挂单：方案可行且无需撤单
+    plan = post(client, "/api/limit/trial", {"limit": 500}).get_json()["plan"]
+    assert plan["feasible"] is True
+    assert plan["cancelled"] == [] and plan["cancelled_lots"] == 0
+    assert plan["max_margin"] == 120
+    assert plan["current_limit"] == 1000
+
+    # 提高限额也允许
+    resp = post(client, "/api/limit", {"limit": 2000})
+    assert resp.status_code == 200
+    assert resp.get_json()["snapshot"]["margin_limit"] == 2000
+
+    # 非法限额
+    assert post(client, "/api/limit/trial", {"limit": -1}).status_code == 400
+    assert post(client, "/api/limit/trial", {}).status_code == 400
+    assert post(client, "/api/limit", {"limit": 1.5}).status_code == 400
+    # 限额在 2000 元，非法请求不得改动
+    assert client.get("/api/state").get_json()["margin_limit"] == 2000
+
+    # 手动撤单不带风控原因标记
+    oid = _place(client, "single", "buy", 1, leg="near")
+    snap = post(client, f"/api/orders/{oid}/cancel").get_json()
+    assert snap["orders"][-1]["cancel_reason"] is None
+
+
+def test_limit_token_invalidated_by_previous_limit_change(client):
+    setup(client, cash=5000, near=0, far=0)
+    _place(client, "single", "buy", 5, leg="near")
+    _place(client, "single", "buy", 3, leg="far")
+
+    plan = post(client, "/api/limit/trial", {"limit": 800}).get_json()["plan"]
+    assert plan["cancelled"] == []  # 最坏 800 <= 800，无需撤单
+    assert post(client, "/api/limit", {"limit": 800}).status_code == 200
+    # 限额已变，同一 token 再提交必须按旧方案拒绝
+    resp = post(client, "/api/limit", {
+        "limit": 800,
+        "book_token": plan["book_token"],
+        "cancel_order_ids": [r["order_id"] for r in plan["cancelled"]],
+    })
+    assert resp.status_code == 409
+    assert resp.get_json()["stale"] is True
+
+
+def test_limit_token_invalidated_by_reset(client):
+    """重置演练也算账面变化：重置前的方案不能在新期初上撤单或改限额。"""
+    setup(client, cash=5000, near=0, far=0)
+    _place(client, "single", "buy", 5, leg="near")
+    plan = post(client, "/api/limit/trial", {"limit": 300}).get_json()["plan"]
+    assert plan["cancelled"] != []
+
+    reset_snap = setup(client, cash=5000, near=0, far=0)  # 同样参数的干净重置
+    resp = post(client, "/api/limit", {
+        "limit": 300,
+        "book_token": plan["book_token"],
+        "cancel_order_ids": [r["order_id"] for r in plan["cancelled"]],
+    })
+    assert resp.status_code == 409
+    assert resp.get_json()["stale"] is True
+    after = client.get("/api/state").get_json()
+    assert after["margin_limit"] == reset_snap["margin_limit"] == 5000
+    assert after["orders"] == []
+
+
+def test_limit_plan_after_cancel_of_active_order_invalidates_token(client):
+    setup(client, cash=5000, near=0, far=0)
+    _place(client, "single", "buy", 5, leg="near")
+    other = _place(client, "single", "buy", 3, leg="far")
+    plan = post(client, "/api/limit/trial", {"limit": 500}).get_json()["plan"]
+    assert plan["cancelled"] != []
+
+    # 求解期间手工撤掉另一张单，旧方案同样失效
+    post(client, f"/api/orders/{other}/cancel")
+    resp = post(client, "/api/limit", {
+        "limit": 500, "book_token": plan["book_token"],
+    })
+    assert resp.status_code == 409
+    assert resp.get_json()["stale"] is True
+    assert client.get("/api/state").get_json()["margin_limit"] == 5000
 
 
 def test_full_workflow_invariant_margin_never_exceeds_cash_after_accept(client):
